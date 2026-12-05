@@ -3,10 +3,11 @@ name: Windows
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   actions: write
 
 jobs:
@@ -59,6 +60,26 @@ jobs:
           name: ${{ env.STAGE }}
           path: ${{ env.STAGE }}.zip
           if-no-files-found: error
+
+      - name: Attach zip to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="macOS 改为已签名的 xps2pdf.app, 打开不再闪退. 命令行程序是旁边的 xps2pdfc."
+          for i in $(seq 1 20); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            gh release create "$TAG" --title "$TAG" --notes "$NOTES" && break
+            echo "waiting for release $TAG ($i)"
+            sleep 10
+          done
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" "${STAGE}.zip" --clobber
 
   release-cache:
     needs: windows

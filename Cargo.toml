@@ -1,6 +1,6 @@
 [package]
 name = "xps2pdf"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "把 XPS / OXPS 转成 PDF. Windows 与 macOS 共用同一套纯 Rust 转换, 不依赖系统 XPS 组件."
 publish = false

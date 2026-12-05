@@ -3,7 +3,12 @@ name: macOS
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
 
 jobs:
   macos:
@@ -34,16 +39,44 @@ jobs:
         run: cargo test --target ${{ matrix.target }}
 
       - name: Build
-        run: cargo build -r --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.asset }}" = "macos-x64" ]; then
+            arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          fi
+          # 显式 -arch 会让 -MO 被拒. Intel 包用 Rosetta 跑 x86_64 的 metal, 着色器架构跟进程走.
+          wrap="${RUNNER_TEMP}/xcrun-wrap"
+          mkdir -p "$wrap"
+          printf '%s\n' \
+            '#!/bin/bash' \
+            'if [[ "${CARGO_CFG_TARGET_ARCH:-}" == "x86_64" ]]; then' \
+            '  exec arch -x86_64 /usr/bin/xcrun "$@"' \
+            'fi' \
+            'exec /usr/bin/xcrun "$@"' \
+            > "$wrap/xcrun"
+          chmod +x "$wrap/xcrun"
+          export PATH="$wrap:$PATH"
+          # strip 会拆掉链接器写下的签名, macOS 会在启动时直接杀掉进程.
+          export CARGO_PROFILE_RELEASE_STRIP=none
+          cargo build -r --target ${{ matrix.target }}
 
       - name: Pack
+        shell: bash
         run: |
           set -euo pipefail
           VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           STAGE="xps2pdf-${VER}-${{ matrix.asset }}"
-          mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/xps2pdf" "$STAGE/"
-          chmod +x "$STAGE/xps2pdf"
+          APP="$STAGE/xps2pdf.app"
+          mkdir -p "$APP/Contents/MacOS"
+          cp "target/${{ matrix.target }}/release/xps2pdf" "$APP/Contents/MacOS/xps2pdf"
+          cp "target/${{ matrix.target }}/release/xps2pdfc" "$STAGE/xps2pdfc"
+          sed "s/__VERSION__/${VER}/g" pack/macos/Info.plist > "$APP/Contents/Info.plist"
+          chmod +x "$APP/Contents/MacOS/xps2pdf" "$STAGE/xps2pdfc"
+          codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/xps2pdf"
+          codesign --force --sign - --timestamp=none "$STAGE/xps2pdfc"
+          codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --verbose=2 "$APP"
           ditto -c -k --sequesterRsrc --keepParent "$STAGE" "${STAGE}.zip"
           echo "STAGE=$STAGE" >> "$GITHUB_ENV"
           ls -lh "${STAGE}.zip"
@@ -53,3 +86,40 @@ jobs:
           name: ${{ env.STAGE }}
           path: ${{ env.STAGE }}.zip
           if-no-files-found: error
+
+      - name: Attach zip to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="macOS 改为已签名的 xps2pdf.app, 打开不再闪退. 命令行程序是旁边的 xps2pdfc."
+          for i in $(seq 1 20); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            gh release create "$TAG" --title "$TAG" --notes "$NOTES" && break
+            echo "waiting for release $TAG ($i)"
+            sleep 10
+          done
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" "${STAGE}.zip" --clobber
+
+  release-cache:
+    needs: macos
+    if: always() && needs.macos.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Release build cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="${{ github.repository }}"
+          gh cache list --repo "$repo" --limit 100 --json id,key \
+            --jq '.[] | select(.key | test("macos-")) | .id' > /tmp/cache-ids.txt || true
+          while read -r id; do
+            [ -n "$id" ] || continue
+            gh cache delete "$id" --repo "$repo" || true
+          done < /tmp/cache-ids.txt
