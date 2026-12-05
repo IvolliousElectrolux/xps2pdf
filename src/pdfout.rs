@@ -482,7 +482,8 @@ fn write_resources(mut resources: Resources<'_>, used: &Used) {
 }
 
 fn deflate(data: &[u8]) -> Vec<u8> {
-    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+    // 乐谱页是大量重复路径. 级别 1 体积接近, 压缩快一个数量级.
+    miniz_oxide::deflate::compress_to_vec_zlib(data, 1)
 }
 
 fn push_warn(warnings: &mut Vec<String>, msg: String) {

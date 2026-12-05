@@ -1,0 +1,77 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64
+          cache-all-crates: true
+          cache-provider: github
+
+      - name: Format
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        continue-on-error: true
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -W clippy::all
+
+      - name: Test
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build
+        run: cargo build -r --target x86_64-pc-windows-msvc
+
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          STAGE="xps2pdf-${VER}-windows-x64"
+          mkdir -p "$STAGE"
+          cp target/x86_64-pc-windows-msvc/release/xps2pdf.exe "$STAGE/"
+          cp target/x86_64-pc-windows-msvc/release/xps2pdfc.exe "$STAGE/xps2pdf.com"
+          tar -a -cf "${STAGE}.zip" "$STAGE"
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
+          ls -lh "${STAGE}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.STAGE }}
+          path: ${{ env.STAGE }}.zip
+          if-no-files-found: error
+
+  release-cache:
+    needs: windows
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Release build cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          gh cache list --limit 100 --json id,key --jq '.[] | select(.key | test("windows-x64")) | .id' \
+            | while read -r id; do
+                [ -n "$id" ] || continue
+                gh cache delete "$id" || true
+              done

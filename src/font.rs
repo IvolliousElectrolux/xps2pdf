@@ -266,10 +266,9 @@ pub fn outline_placements(
 ) -> PathGeom {
     let mut geom = PathGeom::empty();
     geom.fill = crate::geom::FillRule::NonZero;
-    let Ok(face) = Face::parse(font, 0) else {
+    let Some(upem) = cached_upem(font) else {
         return geom;
     };
-    let upem = face.units_per_em().max(1) as f32;
     let scale = em / upem;
     let shear = if italic { ITALIC_SHEAR } else { 0.0 };
     for place in placements {
@@ -278,82 +277,196 @@ pub fn outline_placements(
         } else {
             (place.u, -place.v)
         };
-        let mut sink = OutlineSink {
-            cmds: Vec::new(),
+        stamp(
+            &mut geom.cmds,
+            &cached_glyph(font, place.gid),
             scale,
             shear,
             sideways,
-            pen_x: place.x + ox,
-            pen_y: place.y + oy,
+            place.x + ox,
+            place.y + oy,
             world,
-            current: Point::new(0.0, 0.0),
-        };
-        let _ = face.outline_glyph(GlyphId(place.gid), &mut sink);
-        geom.cmds.append(&mut sink.cmds);
+        );
     }
     geom
 }
 
-struct OutlineSink {
-    cmds: Vec<PathCmd>,
+#[derive(Clone)]
+enum RawCmd {
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+struct FontSlot {
+    font: Arc<Vec<u8>>,
+    upem: f32,
+    glyphs: std::collections::HashMap<u16, Arc<[RawCmd]>>,
+}
+
+thread_local! {
+    static FONT_CACHE: std::cell::RefCell<std::collections::HashMap<usize, FontSlot>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn font_key(font: &Arc<Vec<u8>>) -> usize {
+    Arc::as_ptr(font) as usize
+}
+
+fn cached_upem(font: &Arc<Vec<u8>>) -> Option<f32> {
+    ensure_slot(font);
+    let key = font_key(font);
+    let upem = FONT_CACHE.with(|cache| {
+        cache.borrow().get(&key).and_then(|slot| {
+            if Arc::ptr_eq(&slot.font, font) && slot.upem > 0.0 {
+                Some(slot.upem)
+            } else {
+                None
+            }
+        })
+    });
+    upem
+}
+
+fn ensure_slot(font: &Arc<Vec<u8>>) {
+    let key = font_key(font);
+    let ready = FONT_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.font, font))
+    });
+    if ready {
+        return;
+    }
+    let upem = Face::parse(font, 0)
+        .map(|face| face.units_per_em().max(1) as f32)
+        .unwrap_or(0.0);
+    FONT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.get(&key).is_some_and(|slot| Arc::ptr_eq(&slot.font, font)) {
+            return;
+        }
+        cache.insert(
+            key,
+            FontSlot {
+                font: Arc::clone(font),
+                upem,
+                glyphs: std::collections::HashMap::new(),
+            },
+        );
+    });
+}
+
+fn cached_glyph(font: &Arc<Vec<u8>>, gid: u16) -> Arc<[RawCmd]> {
+    ensure_slot(font);
+    let key = font_key(font);
+    if let Some(hit) = FONT_CACHE.with(|cache| {
+        cache.borrow().get(&key).and_then(|slot| {
+            if Arc::ptr_eq(&slot.font, font) {
+                slot.glyphs.get(&gid).cloned()
+            } else {
+                None
+            }
+        })
+    }) {
+        return hit;
+    }
+    let cmds: Arc<[RawCmd]> = Face::parse(font, 0)
+        .map(|face| raw_glyph(&face, gid))
+        .unwrap_or_default()
+        .into();
+    FONT_CACHE.with(|cache| {
+        if let Some(slot) = cache.borrow_mut().get_mut(&key) {
+            if Arc::ptr_eq(&slot.font, font) {
+                slot.glyphs.insert(gid, Arc::clone(&cmds));
+            }
+        }
+    });
+    cmds
+}
+
+fn raw_glyph(face: &Face<'_>, gid: u16) -> Vec<RawCmd> {
+    struct Sink {
+        cmds: Vec<RawCmd>,
+    }
+    impl OutlineBuilder for Sink {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.cmds.push(RawCmd::Move(x, y));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.cmds.push(RawCmd::Line(x, y));
+        }
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            self.cmds.push(RawCmd::Quad(x1, y1, x, y));
+        }
+        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+            self.cmds.push(RawCmd::Cubic(x1, y1, x2, y2, x, y));
+        }
+        fn close(&mut self) {
+            self.cmds.push(RawCmd::Close);
+        }
+    }
+    let mut sink = Sink { cmds: Vec::new() };
+    let _ = face.outline_glyph(GlyphId(gid), &mut sink);
+    sink.cmds
+}
+
+fn stamp(
+    out: &mut Vec<PathCmd>,
+    cmds: &[RawCmd],
     scale: f32,
     shear: f32,
     sideways: bool,
     pen_x: f32,
     pen_y: f32,
     world: Matrix,
-    current: Point,
-}
-
-impl OutlineSink {
-    fn map(&self, mut x: f32, mut y: f32) -> Point {
-        if self.shear != 0.0 {
-            x += y * self.shear;
+) {
+    let mut current = Point::new(0.0, 0.0);
+    let map = |mut x: f32, mut y: f32| {
+        if shear != 0.0 {
+            x += y * shear;
         }
-        if self.sideways {
+        if sideways {
             let nx = y;
             let ny = -x;
             x = nx;
             y = ny;
         }
-        let local = Point::new(self.pen_x + x * self.scale, self.pen_y - y * self.scale);
-        self.world.apply(local)
-    }
-}
-
-impl OutlineBuilder for OutlineSink {
-    fn move_to(&mut self, x: f32, y: f32) {
-        let p = self.map(x, y);
-        self.current = p;
-        self.cmds.push(PathCmd::Move(p));
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        let p = self.map(x, y);
-        self.current = p;
-        self.cmds.push(PathCmd::Line(p));
-    }
-
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        let p0 = self.current;
-        let c = self.map(x1, y1);
-        let p = self.map(x, y);
-        let c1 = Point::new(p0.x + (2.0 / 3.0) * (c.x - p0.x), p0.y + (2.0 / 3.0) * (c.y - p0.y));
-        let c2 = Point::new(p.x + (2.0 / 3.0) * (c.x - p.x), p.y + (2.0 / 3.0) * (c.y - p.y));
-        self.current = p;
-        self.cmds.push(PathCmd::Cubic(c1, c2, p));
-    }
-
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        let c1 = self.map(x1, y1);
-        let c2 = self.map(x2, y2);
-        let p = self.map(x, y);
-        self.current = p;
-        self.cmds.push(PathCmd::Cubic(c1, c2, p));
-    }
-
-    fn close(&mut self) {
-        self.cmds.push(PathCmd::Close);
+        world.apply(Point::new(pen_x + x * scale, pen_y - y * scale))
+    };
+    for cmd in cmds {
+        match *cmd {
+            RawCmd::Move(x, y) => {
+                let p = map(x, y);
+                current = p;
+                out.push(PathCmd::Move(p));
+            }
+            RawCmd::Line(x, y) => {
+                let p = map(x, y);
+                current = p;
+                out.push(PathCmd::Line(p));
+            }
+            RawCmd::Quad(x1, y1, x, y) => {
+                let p0 = current;
+                let c = map(x1, y1);
+                let p = map(x, y);
+                let c1 = Point::new(p0.x + (2.0 / 3.0) * (c.x - p0.x), p0.y + (2.0 / 3.0) * (c.y - p0.y));
+                let c2 = Point::new(p.x + (2.0 / 3.0) * (c.x - p.x), p.y + (2.0 / 3.0) * (c.y - p.y));
+                current = p;
+                out.push(PathCmd::Cubic(c1, c2, p));
+            }
+            RawCmd::Cubic(x1, y1, x2, y2, x, y) => {
+                let c1 = map(x1, y1);
+                let c2 = map(x2, y2);
+                let p = map(x, y);
+                current = p;
+                out.push(PathCmd::Cubic(c1, c2, p));
+            }
+            RawCmd::Close => out.push(PathCmd::Close),
+        }
     }
 }
 

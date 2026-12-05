@@ -783,16 +783,7 @@ impl<'a, R: Read + Seek> Loader<'a, R> {
         if path.cmds.is_empty() {
             return;
         }
-        let local_bounds = glyph_bounds(glyph);
-        let baked_for_brush = font::outline_placements(
-            &glyph.font,
-            glyph.em,
-            &glyph.places,
-            glyph.italic,
-            glyph.sideways,
-            Matrix::identity(),
-        );
-        let fill = self.bake_fill(&glyph.fill, local_bounds.or(baked_for_brush.bounds()), world, &path, opacity);
+        let fill = self.bake_fill(&glyph.fill, glyph_bounds(glyph), world, &path, opacity);
         let Some(fill) = fill else {
             return;
         };
@@ -1467,8 +1458,36 @@ fn parse_spread(s: Option<&str>) -> Spread {
     }
 }
 
+/// XPS `UnicodeString` 用 `{}` 转义紧随的一个字符. `{` 写成 `{}{`, `}` 写成 `{}}`.
 fn unescape_unicode(s: &str) -> String {
-    s.replace("{}", "{")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '{' && chars.peek() == Some(&'}') {
+            chars.next();
+            if let Some(lit) = chars.next() {
+                out.push(lit);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unescape_unicode;
+
+    #[test]
+    fn unicode_string_escapes_one_character() {
+        assert_eq!(unescape_unicode("{}{"), "{");
+        assert_eq!(unescape_unicode("{}}"), "}");
+        assert_eq!(unescape_unicode("a{}{b{}}c"), "a{b}c");
+        assert_eq!(unescape_unicode("Andante"), "Andante");
+        assert_eq!(unescape_unicode(""), "");
+        assert_eq!(unescape_unicode("{}"), "");
+    }
 }
 
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {

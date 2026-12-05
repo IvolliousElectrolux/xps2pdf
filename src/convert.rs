@@ -139,16 +139,64 @@ pub fn is_xps_path(path: &Path) -> bool {
     }
 }
 
+pub struct Sourced {
+    /// 计算相对路径时去掉的根目录.
+    pub anchor: PathBuf,
+    /// 一次传入多个目录时, 用目录名把各自的树分开.
+    pub label: Option<PathBuf>,
+    pub path: PathBuf,
+}
+
 pub fn collect_inputs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    collect_sourced(paths).into_iter().map(|s| s.path).collect()
+}
+
+pub fn collect_sourced(paths: &[PathBuf]) -> Vec<Sourced> {
+    collect_excluding(paths, None)
+}
+
+pub fn collect_excluding(paths: &[PathBuf], exclude: Option<&Path>) -> Vec<Sourced> {
+    let multi = paths.len() > 1;
     let mut out = Vec::new();
     for path in paths {
-        walk(path, 0, &mut out);
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if exclude.is_some_and(|root| contained_in(path, root)) {
+            continue;
+        }
+        if meta.is_dir() {
+            let label = if multi {
+                path.file_name().map(PathBuf::from)
+            } else {
+                None
+            };
+            walk(path, path, label.as_deref(), exclude, 0, &mut out);
+        } else if meta.is_file() {
+            let anchor = path.parent().unwrap_or(Path::new("")).to_path_buf();
+            walk(path, &anchor, None, exclude, 0, &mut out);
+        }
     }
     out
 }
 
-fn walk(path: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    if depth > 8 {
+const MAX_DEPTH: u32 = 64;
+
+fn contained_in(path: &Path, root: &Path) -> bool {
+    let path_c: Vec<_> = path.components().collect();
+    let root_c: Vec<_> = root.components().collect();
+    path_c.len() >= root_c.len()
+        && path_c
+            .iter()
+            .zip(&root_c)
+            .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
+fn walk(path: &Path, anchor: &Path, label: Option<&Path>, exclude: Option<&Path>, depth: u32, out: &mut Vec<Sourced>) {
+    if depth > MAX_DEPTH {
         return;
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -164,12 +212,77 @@ fn walk(path: &Path, depth: u32, out: &mut Vec<PathBuf>) {
         let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
         kids.sort();
         for kid in kids {
-            walk(&kid, depth + 1, out);
+            if exclude.is_some_and(|root| contained_in(&kid, root)) {
+                continue;
+            }
+            walk(&kid, anchor, label, exclude, depth + 1, out);
         }
         return;
     }
     if meta.is_file() && is_xps_path(path) {
-        out.push(path.to_path_buf());
+        out.push(Sourced {
+            anchor: anchor.to_path_buf(),
+            label: label.map(PathBuf::from),
+            path: path.to_path_buf(),
+        });
+    }
+}
+
+/// 把 `src` 相对 `anchor` 的目录结构接到 `out_dir` 下面, 扩展名改为 pdf.
+pub fn mirror_pdf(out_dir: &Path, src: &Sourced, used: &mut Vec<String>) -> PathBuf {
+    let mut rel = relative_to(&src.path, &src.anchor);
+    if let Some(label) = &src.label {
+        rel = label.join(rel);
+    }
+    rel.set_extension("pdf");
+    claim_pdf(out_dir.join(rel), &src.path, used)
+}
+
+fn relative_to(path: &Path, root: &Path) -> PathBuf {
+    if let Ok(rel) = path.strip_prefix(root) {
+        if !rel.as_os_str().is_empty() {
+            return rel.to_path_buf();
+        }
+    }
+    let path_c: Vec<_> = path.components().collect();
+    let root_c: Vec<_> = root.components().collect();
+    if path_c.len() > root_c.len()
+        && path_c
+            .iter()
+            .zip(&root_c)
+            .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+    {
+        let mut rel = PathBuf::new();
+        for c in &path_c[root_c.len()..] {
+            rel.push(c.as_os_str());
+        }
+        return rel;
+    }
+    PathBuf::from(path.file_name().unwrap_or_default())
+}
+
+pub(crate) fn place_pdf(dest: PathBuf, src: &Path, used: &mut Vec<String>) -> PathBuf {
+    claim_pdf(dest, src, used)
+}
+
+fn claim_pdf(dest: PathBuf, src: &Path, used: &mut Vec<String>) -> PathBuf {
+    let parent = dest.parent().unwrap_or(Path::new("")).to_path_buf();
+    let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    let mut name = format!("{stem}.pdf");
+    let mut n = 2u32;
+    loop {
+        let candidate = if parent.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            parent.join(&name)
+        };
+        let key = candidate.to_string_lossy().to_ascii_lowercase();
+        if !used.iter().any(|u| u == &key) && !same_path(&candidate, src) {
+            used.push(key);
+            return candidate;
+        }
+        name = format!("{stem} ({n}).pdf");
+        n += 1;
     }
 }
 
@@ -412,6 +525,57 @@ mod tests {
         let mut used = Vec::new();
         let in_dir = dest_pdf(Path::new("out"), &src, &mut used);
         assert_eq!(in_dir, PathBuf::from("out").join("score.pdf"));
+    }
+
+    #[test]
+    fn mirror_keeps_relative_directories() {
+        let src = Sourced {
+            anchor: PathBuf::from("scores"),
+            label: None,
+            path: PathBuf::from("scores/beethoven/op10/no1.xps"),
+        };
+        let mut used = Vec::new();
+        let dest = mirror_pdf(Path::new("pdf"), &src, &mut used);
+        assert_eq!(dest, PathBuf::from("pdf/beethoven/op10/no1.pdf"));
+        let other = Sourced {
+            anchor: PathBuf::from("scores"),
+            label: None,
+            path: PathBuf::from("scores/beethoven/op10/no1.oxps"),
+        };
+        let dest2 = mirror_pdf(Path::new("pdf"), &other, &mut used);
+        assert_eq!(dest2, PathBuf::from("pdf/beethoven/op10/no1 (2).pdf"));
+        let labeled = Sourced {
+            anchor: PathBuf::from("A"),
+            label: Some(PathBuf::from("A")),
+            path: PathBuf::from("A/sub/a.xps"),
+        };
+        let dest3 = mirror_pdf(Path::new("pdf"), &labeled, &mut used);
+        assert_eq!(dest3, PathBuf::from("pdf/A/sub/a.pdf"));
+    }
+
+    #[test]
+    fn collect_walks_past_the_old_depth_limit() {
+        let root = std::env::temp_dir().join(format!("xps2pdf-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut dir = root.clone();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            dir.push(name);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("piece.xps");
+        std::fs::write(&src, b"x").unwrap();
+        let found = collect_sourced(std::slice::from_ref(&root));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, src);
+        let mut used = Vec::new();
+        let dest = mirror_pdf(Path::new("out"), &found[0], &mut used);
+        let mut expect = PathBuf::from("out");
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            expect.push(name);
+        }
+        expect.push("piece.pdf");
+        assert_eq!(dest, expect);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     fn inflate_first_stream(pdf: &[u8]) -> String {
