@@ -69,9 +69,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -uo pipefail
-          gh cache list --limit 100 --json id,key --jq '.[] | select(.key | test("windows-x64")) | .id' \
-            | while read -r id; do
-                [ -n "$id" ] || continue
-                gh cache delete "$id" || true
-              done
+          repo="${{ github.repository }}"
+          gh cache list --repo "$repo" --limit 100 --json id,key \
+            --jq '.[] | select(.key | test("windows-x64")) | .id' > /tmp/cache-ids.txt || true
+          while read -r id; do
+            [ -n "$id" ] || continue
+            gh cache delete "$id" --repo "$repo" || true
+          done < /tmp/cache-ids.txt
