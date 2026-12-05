@@ -20,7 +20,7 @@ jobs:
             asset: macos-arm64
           - target: x86_64-apple-darwin
             asset: macos-x64
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
